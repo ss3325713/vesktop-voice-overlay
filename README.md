@@ -27,7 +27,9 @@ No title bars, no rectangular boxes, and no clutter — just floating circular D
 
 ## Screenshots
 
-> Add screenshots of the floating circular overlay and hover controls here (e.g., `docs/overlay.png`).
+| Floating Overlay (Active Speaker) | Hover Controls (Locked / Click-Through) | Unlocked (Draggable Mode) |
+| :---: | :---: | :---: |
+| ![Active Speaker](docs/overlay-active-speaker.png) | ![Hover Controls](docs/overlay-hover-controls.png) | ![Unlocked Mode](docs/overlay-unlocked.png) |
 
 ---
 
