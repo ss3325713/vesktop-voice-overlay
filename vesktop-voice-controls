@@ -1,0 +1,1509 @@
+#!/usr/bin/env python3
+"""Discord-mobile-style floating circular voice overlay for Vesktop on Linux Mint (X11)."""
+
+import asyncio
+import configparser
+import hashlib
+import io
+import json
+import math
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.request
+
+import cairo
+import gi
+import websockets
+from PIL import Image
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gio", "2.0")
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+DISCOVER_CONFIG = os.path.expanduser(
+    "~/.var/app/io.github.trigg.discover_overlay/config/discover_overlay/config.ini"
+)
+STATE_DIR = os.path.expanduser(os.environ.get("VESKTOP_OVERLAY_STATE_DIR", "~/.config/vesktop-voice-controls"))
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+TOKEN_FILE = os.path.join(STATE_DIR, "token.txt")
+CACHE_DIR = os.path.expanduser("~/.cache/vesktop-voice-controls/avatars")
+
+CLIENT_ID = "207646673902501888"
+ORIGIN = "https://streamkit.discord.com"
+RPC_PORTS = tuple(
+    int(p) for p in os.environ.get("VESKTOP_RPC_PORTS", "6463,6464,6465").split(",") if p.strip()
+)
+APP_ID = os.environ.get("VESKTOP_OVERLAY_APP_ID", "com.vesktop.VoiceOverlay")
+
+AVATAR_D = 46
+AVATAR_GAP = 10
+PAD = 12
+BTN_D = 34
+BTN_GAP = 8
+CONTROLS_W = 3 * BTN_D + 2 * BTN_GAP + 18  # Space for 3 floating hover action circles
+MAX_AVATARS = 8
+
+AVATAR_PALETTE = [
+    (0.35, 0.40, 0.95),
+    (0.18, 0.65, 0.45),
+    (0.85, 0.55, 0.16),
+    (0.82, 0.28, 0.36),
+    (0.56, 0.34, 0.85),
+    (0.15, 0.58, 0.72),
+]
+
+
+def load_state():
+    defaults = {"x": 16, "y": 16, "visible": True, "interactive": False, "auto_mode": True}
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        defaults.update({k: data[k] for k in defaults if k in data})
+    except Exception:
+        pass
+    return defaults
+
+
+def save_state(state):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def read_access_token():
+    if os.path.exists(TOKEN_FILE):
+        try:
+            with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+        except Exception:
+            pass
+    if os.path.exists(DISCOVER_CONFIG):
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.read(DISCOVER_CONFIG)
+        tok = cp.get("cache", "access_token", fallback=None)
+        if tok:
+            return tok
+    return None
+
+
+def save_access_token(token):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(token)
+    except Exception:
+        pass
+
+
+def pil_to_cairo_surface(pil_img, size_px):
+    img = pil_img.convert("RGBA").resize((size_px, size_px), Image.Resampling.LANCZOS)
+    # PIL RGBA -> Cairo ARGB32 (little-endian BGRA premultiplied)
+    r, g, b, a = img.split()
+    bgra = Image.merge("RGBA", (b, g, r, a)).tobytes("raw", "RGBA")
+    arr = bytearray(bgra)
+    # Premultiply alpha for Cairo ARGB32
+    for i in range(0, len(arr), 4):
+        alpha = arr[i + 3]
+        if alpha < 255:
+            arr[i] = (arr[i] * alpha) // 255
+            arr[i + 1] = (arr[i + 1] * alpha) // 255
+            arr[i + 2] = (arr[i + 2] * alpha) // 255
+    stride = cairo.ImageSurface.format_stride_for_width(cairo.FORMAT_ARGB32, size_px)
+    return cairo.ImageSurface.create_for_data(arr, cairo.FORMAT_ARGB32, size_px, size_px, stride)
+
+
+class AvatarManager:
+    """Downloads and caches Discord circular avatar surfaces off the UI thread."""
+
+    def __init__(self, on_ready_cb):
+        self._on_ready_cb = on_ready_cb
+        self._surfaces = {}
+        self._pending = set()
+        self._lock = threading.Lock()
+        os.makedirs(CACHE_DIR, exist_ok=True)
+
+    def get_surface(self, user_id, avatar_hash):
+        if not avatar_hash:
+            return None
+        key = f"{user_id}_{avatar_hash}"
+        with self._lock:
+            if key in self._surfaces:
+                return self._surfaces[key]
+            if key in self._pending:
+                return None
+            self._pending.add(key)
+
+        threading.Thread(
+            target=self._fetch_worker, args=(user_id, avatar_hash, key), daemon=True
+        ).start()
+        return None
+
+    def _fetch_worker(self, user_id, avatar_hash, key):
+        cache_path = os.path.join(CACHE_DIR, f"{key}.png")
+        try:
+            if not os.path.exists(cache_path):
+                ext = "png"
+                url = f"https://cdn.discordapp.com/avatars/{user_id}/{avatar_hash}.{ext}?size=128"
+                req = urllib.request.Request(url, headers={"User-Agent": "VesktopOverlay/1.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = resp.read()
+                with open(cache_path, "wb") as f:
+                    f.write(data)
+            with Image.open(cache_path) as im:
+                surf = pil_to_cairo_surface(im, AVATAR_D * 2)
+            with self._lock:
+                self._surfaces[key] = surf
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self._pending.discard(key)
+        GLib.idle_add(self._on_ready_cb)
+
+
+def draw_rounded_rect(ctx, x, y, w, h, r):
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+def draw_mic_vector(ctx, cx, cy, size, muted=False, color=(1, 1, 1, 1)):
+    ctx.save()
+    ctx.translate(cx, cy)
+    s = size / 24.0
+    ctx.scale(s, s)
+    ctx.set_source_rgba(*color)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+
+    # Capsule body
+    draw_rounded_rect(ctx, -3.2, -8.5, 6.4, 10.5, 3.2)
+    ctx.fill()
+
+    # Cradle arc + stand
+    ctx.set_line_width(2.0)
+    ctx.new_path()
+    ctx.arc(0, -1.2, 6.2, 0.15, math.pi - 0.15)
+    ctx.stroke()
+    ctx.move_to(0, 5.0)
+    ctx.line_to(0, 8.5)
+    ctx.move_to(-3.5, 8.5)
+    ctx.line_to(3.5, 8.5)
+    ctx.stroke()
+
+    if muted:
+        ctx.set_line_width(2.4)
+        ctx.move_to(-7.5, -7.5)
+        ctx.line_to(7.5, 7.5)
+        ctx.stroke()
+    ctx.restore()
+
+
+def draw_headphones_vector(ctx, cx, cy, size, deafened=False, color=(1, 1, 1, 1)):
+    ctx.save()
+    ctx.translate(cx, cy)
+    s = size / 24.0
+    ctx.scale(s, s)
+    ctx.set_source_rgba(*color)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_line_join(cairo.LINE_JOIN_ROUND)
+
+    ctx.set_line_width(2.1)
+    ctx.new_path()
+    ctx.arc(0, 0.5, 6.8, math.pi, 2 * math.pi)
+    ctx.stroke()
+
+    draw_rounded_rect(ctx, -8.2, 0.0, 3.6, 7.0, 1.6)
+    ctx.fill()
+    draw_rounded_rect(ctx, 4.6, 0.0, 3.6, 7.0, 1.6)
+    ctx.fill()
+
+    if deafened:
+        ctx.set_line_width(2.4)
+        ctx.move_to(-7.5, -7.5)
+        ctx.line_to(7.5, 7.5)
+        ctx.stroke()
+    ctx.restore()
+
+
+def draw_lock_vector(ctx, cx, cy, size, locked=True, color=(1, 1, 1, 1)):
+    ctx.save()
+    ctx.translate(cx, cy)
+    s = size / 24.0
+    ctx.scale(s, s)
+    ctx.set_source_rgba(*color)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.set_line_width(2.0)
+
+    # Shackle (closed when locked, lifted/open on right when unlocked)
+    ctx.new_path()
+    if locked:
+        ctx.arc(0, -2.5, 3.8, math.pi, 2 * math.pi)
+        ctx.move_to(-3.8, -2.5)
+        ctx.line_to(-3.8, 0.0)
+        ctx.move_to(3.8, -2.5)
+        ctx.line_to(3.8, 0.0)
+    else:
+        ctx.arc(-1.8, -4.0, 3.8, math.pi, 1.88 * math.pi)
+        ctx.move_to(-5.6, -4.0)
+        ctx.line_to(-5.6, 0.0)
+    ctx.stroke()
+
+    # Lock body
+    draw_rounded_rect(ctx, -5.8, 0.0, 11.6, 8.2, 2.2)
+    ctx.fill()
+    ctx.restore()
+
+
+class OverlayWindow(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, type=Gtk.WindowType.TOPLEVEL)
+        self.set_title("Vesktop Voice Overlay")
+        self.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_accept_focus(False)
+        self.set_resizable(False)
+        self.stick()
+
+        screen = self.get_screen()
+        visual = screen.get_rgba_visual()
+        if visual is not None and screen.is_composited():
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+
+        self.state = load_state()
+        self.pos_x = int(self.state["x"])
+        self.pos_y = int(self.state["y"])
+        self.auto_mode = bool(self.state["auto_mode"])
+        self.manual_visible = bool(self.state["visible"])
+        self._manual_override = None
+        self.overlay_visible = False if self.auto_mode else self.manual_visible
+        self.interactive = bool(self.state["interactive"])
+
+        self.connected = False
+        self.self_user_id = None
+        self.self_mute = None
+        self.self_deaf = None
+        self.channel_id = None
+        self.participants = {}  # uid -> dict
+        self.speak_anim = {}  # uid -> float 0..1
+
+        self.controls_anim = 0.0
+        self.self_hover = False
+        self.hovered_btn = None  # "mute" | "deaf" | "lock" | "self" | "other" | None
+        self._drag_origin = None
+        self._win_drag_start = None
+        self._dragging = False
+        self._anim_timer = None
+        self._hide_hover_timer = None
+        self._hover_poll_timer = None
+        self._auto_hide_timer = None
+
+        self.loop = None
+        self.ws = None
+        self._nonce = 0
+
+        self.avatars = AvatarManager(self.queue_draw)
+
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.add_events(
+            Gdk.EventMask.EXPOSURE_MASK
+            | Gdk.EventMask.ENTER_NOTIFY_MASK
+            | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.BUTTON1_MOTION_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+        )
+        self.add(self.canvas)
+
+        self.canvas.set_has_tooltip(True)
+        self.canvas.connect("draw", self.on_draw)
+        self.canvas.connect("query-tooltip", self.on_query_tooltip)
+        self.connect("realize", self._on_realize)
+        self.canvas.connect("enter-notify-event", self.on_enter)
+        self.canvas.connect("leave-notify-event", self.on_leave)
+        self.canvas.connect("motion-notify-event", self.on_motion)
+        self.canvas.connect("button-press-event", self.on_button_press)
+        self.canvas.connect("button-release-event", self.on_button_release)
+        self.connect("configure-event", self.on_configure)
+        self.connect("window-state-event", self._on_window_state)
+
+        self._build_tray_icon()
+        self._recompute_layout()
+
+        if self.overlay_visible:
+            self.show_all()
+        else:
+            self.hide()
+        self._sync_hover_poll()
+
+        threading.Thread(target=self._run_rpc_thread, daemon=True).start()
+
+    # ---------- Tray Icon ----------
+    def _build_tray_icon(self):
+        self.tray = Gtk.StatusIcon()
+        self.tray.set_from_icon_name("audio-headset-symbolic")
+        self._update_tray_tooltip()
+        self.tray.connect("activate", lambda *_: self.toggle_interactive())
+        self.tray.connect("popup-menu", self._on_tray_popup)
+
+    def _update_tray_tooltip(self):
+        mode = "Interactive (Draggable)" if self.interactive else "Click-Through"
+        vis = "Visible" if self.overlay_visible else "Hidden"
+        auto_lbl = "Auto (Voice)" if self.auto_mode else "Manual"
+        self.tray.set_tooltip_text(
+            f"Vesktop Overlay • {vis} • {auto_lbl} • {mode}\n"
+            "Click tray: Toggle Lock/Drag (Ctrl+Alt+O)\n"
+            "Show/Hide: Ctrl+Alt+V"
+        )
+
+    def _on_tray_popup(self, icon, button, event_time):
+        menu = Gtk.Menu()
+
+        auto_item = Gtk.CheckMenuItem(label="Auto-Show in Voice Channel")
+        auto_item.set_active(self.auto_mode)
+        auto_item.connect("toggled", lambda w: self.set_auto_mode(w.get_active()))
+        menu.append(auto_item)
+
+        vis_item = Gtk.MenuItem(
+            label="Hide Overlay (Ctrl+Alt+V)" if self.overlay_visible else "Show Overlay (Ctrl+Alt+V)"
+        )
+        vis_item.connect("activate", lambda *_: self.toggle_visible())
+        menu.append(vis_item)
+
+        int_item = Gtk.MenuItem(
+            label="Lock Click-Through (Ctrl+Alt+O)" if self.interactive else "Unlock Interactive / Drag (Ctrl+Alt+O)"
+        )
+        int_item.connect("activate", lambda *_: self.toggle_interactive())
+        menu.append(int_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        mute_item = Gtk.MenuItem(label="Unmute" if self.self_mute is True else "Mute")
+        mute_item.set_sensitive(self.connected and self.self_mute is not None)
+        mute_item.connect("activate", lambda *_: self.toggle_mute())
+        menu.append(mute_item)
+
+        deaf_item = Gtk.MenuItem(label="Undeafen" if self.self_deaf is True else "Deafen")
+        deaf_item.set_sensitive(self.connected and self.self_deaf is not None)
+        deaf_item.connect("activate", lambda *_: self.toggle_deaf())
+        menu.append(deaf_item)
+
+        menu.append(Gtk.SeparatorMenuItem())
+
+        quit_item = Gtk.MenuItem(label="Quit Overlay")
+        quit_item.connect("activate", lambda *_: self.get_application().quit())
+        menu.append(quit_item)
+
+        menu.show_all()
+        menu.popup(None, None, Gtk.StatusIcon.position_menu, icon, button, event_time)
+
+    # ---------- Visibility, Auto-Detection & Toggles ----------
+    def _effective_visible(self):
+        if not self.auto_mode:
+            return self.manual_visible
+        if self._manual_override is not None:
+            return self._manual_override
+        return bool(self.connected and self.channel_id)
+
+    def _apply_visibility(self):
+        target = self._effective_visible()
+        if self.overlay_visible == target:
+            return
+        self.overlay_visible = target
+        if self.overlay_visible:
+            self.deiconify()
+            self.show_all()
+            self._recompute_layout()
+            self._apply_input_shape()
+        else:
+            self._cancel_hide_timer()
+            self.self_hover = False
+            self.controls_anim = 0.0
+            self.hovered_btn = None
+            self.hide()
+        self._sync_hover_poll()
+        self._update_tray_tooltip()
+
+    def _cancel_auto_hide_timer(self):
+        if self._auto_hide_timer is not None:
+            GLib.source_remove(self._auto_hide_timer)
+            self._auto_hide_timer = None
+
+    def _schedule_auto_hide(self):
+        if self._auto_hide_timer is None:
+            self._auto_hide_timer = GLib.timeout_add(350, self._commit_auto_hide)
+
+    def _commit_auto_hide(self):
+        self._auto_hide_timer = None
+        if not (self.connected and self.channel_id):
+            self._manual_override = None
+            self.participants.clear()
+            self.speak_anim.clear()
+            self._recompute_layout()
+            self._apply_visibility()
+        return False
+
+    def set_auto_mode(self, enabled):
+        enabled = bool(enabled)
+        if self.auto_mode == enabled:
+            return
+        self.auto_mode = enabled
+        self.state["auto_mode"] = enabled
+        self._manual_override = None
+        save_state(self.state)
+        self._cancel_auto_hide_timer()
+        self._apply_visibility()
+        self._update_tray_tooltip()
+
+    def toggle_auto_mode(self):
+        self.set_auto_mode(not self.auto_mode)
+
+    def toggle_visible(self):
+        if self.auto_mode:
+            self._manual_override = not self.overlay_visible
+        else:
+            self.manual_visible = not self.manual_visible
+            self.state["visible"] = self.manual_visible
+            save_state(self.state)
+        self._apply_visibility()
+
+    def set_visible_state(self, visible):
+        visible = bool(visible)
+        if self.auto_mode:
+            self._manual_override = visible
+        else:
+            self.manual_visible = visible
+            self.state["visible"] = visible
+            save_state(self.state)
+        self._apply_visibility()
+
+    def toggle_interactive(self):
+        self.interactive = not self.interactive
+        self.state["interactive"] = self.interactive
+        save_state(self.state)
+        if self.interactive and not self.overlay_visible:
+            if self.auto_mode:
+                self._manual_override = True
+            else:
+                self.manual_visible = True
+                self.state["visible"] = True
+                save_state(self.state)
+            self._apply_visibility()
+        elif not self.interactive and self.auto_mode and not (self.connected and self.channel_id):
+            self._manual_override = None
+            self._apply_visibility()
+        if not self.interactive:
+            self._dragging = False
+            self._drag_origin = None
+            self._win_drag_start = None
+        self._sync_hover_poll()
+        self._ensure_anim_running()
+        self._apply_input_shape()
+        self._update_tray_tooltip()
+        self.queue_draw()
+
+    def toggle_mute(self):
+        if not self.connected or self.self_mute is None:
+            return
+        self._send_voice_setting("mute", not self.self_mute)
+
+    def toggle_deaf(self):
+        if not self.connected or self.self_deaf is None:
+            return
+        self._send_voice_setting("deaf", not self.self_deaf)
+
+    # ---------- Geometry & Genuine X11 Click-Through ----------
+    def _monitor_geometry(self):
+        display = Gdk.Display.get_default()
+        if display:
+            mon = display.get_monitor_at_point(self.pos_x, self.pos_y) or display.get_monitor(0)
+            if mon:
+                g = mon.get_geometry()
+                return g.x, g.y, g.width, g.height
+        return 0, 0, 1600, 900
+
+    def _on_right_side(self):
+        sx, _sy, sw, _sh = self._monitor_geometry()
+        return (self.pos_x - sx) > (sw * 0.55)
+
+    def _ordered_participants(self):
+        if not self.channel_id or not self.participants:
+            return []
+        items = list(self.participants.values())
+        items.sort(
+            key=lambda p: (
+                0 if p["id"] == self.self_user_id else 1,
+                p.get("join_order", 0),
+                p.get("name", "").lower(),
+            )
+        )
+        return items[:MAX_AVATARS]
+
+    def _recompute_layout(self):
+        people = self._ordered_participants()
+        count = max(1, len(people))
+        on_right = self._on_right_side()
+        col_h = PAD * 2 + count * AVATAR_D + (count - 1) * AVATAR_GAP
+        win_w = PAD * 2 + AVATAR_D + CONTROLS_W
+        win_h = max(PAD * 2 + AVATAR_D, col_h)
+
+        # Keep the avatar column anchored at (self.pos_x, self.pos_y)
+        win_x = self.pos_x - (CONTROLS_W if on_right else 0)
+        win_y = self.pos_y
+
+        cur_w, cur_h = self.get_size()
+        if (cur_w, cur_h) != (win_w, win_h):
+            self.canvas.set_size_request(win_w, win_h)
+            self.resize(win_w, win_h)
+        self.move(win_x, win_y)
+
+    def _col_x(self):
+        return (CONTROLS_W + PAD) if self._on_right_side() else PAD
+
+    def _self_avatar_center(self):
+        col_x = self._col_x()
+        people = self._ordered_participants()
+        if not people:
+            return col_x + AVATAR_D / 2.0, PAD + AVATAR_D / 2.0
+        for idx, p in enumerate(people):
+            if p["id"] == self.self_user_id:
+                return col_x + AVATAR_D / 2.0, PAD + AVATAR_D / 2.0 + idx * (AVATAR_D + AVATAR_GAP)
+        return None
+
+    def _button_centers(self):
+        center = self._self_avatar_center()
+        if center is None:
+            return None, None, []
+        hub_cx, hub_cy = center
+        on_right = self._on_right_side()
+        direction = -1 if on_right else 1
+
+        buttons = []
+        start_offset = AVATAR_D / 2.0 + 12 + BTN_D / 2.0
+        step = BTN_D + BTN_GAP
+        for idx, name in enumerate(("mute", "deaf", "lock")):
+            cx = hub_cx + direction * (start_offset + idx * step)
+            cy = hub_cy
+            buttons.append((name, cx, cy, BTN_D / 2.0))
+        return hub_cx, hub_cy, buttons
+
+    def _in_self_hover_zone(self, x, y, include_controls=True):
+        center = self._self_avatar_center()
+        if center is None:
+            return False
+        hx, hy = center
+        if math.hypot(x - hx, y - hy) <= AVATAR_D / 2.0 + 3:
+            return True
+        if not include_controls:
+            return False
+        _hx, _hy, buttons = self._button_centers()
+        if not buttons:
+            return False
+        for _name, cx, cy, r in buttons:
+            if math.hypot(x - cx, y - cy) <= r + 6:
+                return True
+        # Bridge strip between my avatar and the last button prevents flicker when moving cursor across gap
+        last_cx = buttons[-1][1]
+        min_x = min(hx, last_cx)
+        max_x = max(hx, last_cx)
+        if min_x <= x <= max_x and abs(y - hy) <= BTN_D / 2.0 + 6:
+            return True
+        return False
+
+    def _cancel_hide_timer(self):
+        if self._hide_hover_timer is not None:
+            GLib.source_remove(self._hide_hover_timer)
+            self._hide_hover_timer = None
+
+    def _set_self_hover(self, active):
+        if active:
+            self._cancel_hide_timer()
+            if not self.self_hover:
+                self.self_hover = True
+                self._apply_input_shape()
+                self._ensure_anim_running()
+        else:
+            if self.self_hover and self._hide_hover_timer is None:
+                self._hide_hover_timer = GLib.timeout_add(200, self._collapse_hover)
+
+    def _collapse_hover(self):
+        self._hide_hover_timer = None
+        if self.get_realized() and self.overlay_visible:
+            display = Gdk.Display.get_default()
+            if display:
+                _scr, px, py = display.get_default_seat().get_pointer().get_position()
+                wx, wy = self.get_position()
+                if self._in_self_hover_zone(px - wx, py - wy, include_controls=True):
+                    return False
+        self.self_hover = False
+        if self.hovered_btn in ("mute", "deaf", "lock", "self"):
+            self.hovered_btn = None
+        self._ensure_anim_running()
+        return False
+
+    def _sync_hover_poll(self):
+        need_poll = self.overlay_visible and not self.interactive
+        if need_poll and self._hover_poll_timer is None:
+            self._hover_poll_timer = GLib.timeout_add(90, self._hover_poll_tick)
+        elif not need_poll and self._hover_poll_timer is not None:
+            GLib.source_remove(self._hover_poll_timer)
+            self._hover_poll_timer = None
+
+    def _hover_poll_tick(self):
+        if not self.overlay_visible or self.interactive:
+            self._hover_poll_timer = None
+            return False
+        if not self.get_realized():
+            return True
+        display = Gdk.Display.get_default()
+        if not display:
+            return True
+        pointer = display.get_default_seat().get_pointer()
+        _scr, px, py = pointer.get_position()
+        win_x, win_y = self.get_position()
+        lx = px - win_x
+        ly = py - win_y
+
+        if self.self_hover:
+            if self._in_self_hover_zone(lx, ly, include_controls=True):
+                self._cancel_hide_timer()
+            else:
+                self._set_self_hover(False)
+        else:
+            if self._in_self_hover_zone(lx, ly, include_controls=False):
+                self._set_self_hover(True)
+        return True
+
+    def _on_realize(self, *_args):
+        self._recompute_layout()
+        self._apply_input_shape()
+
+    def _apply_input_shape(self):
+        if not self.get_realized():
+            return
+        controls_open = self.self_hover or self.controls_anim > 0.05
+        if not self.interactive and not controls_open:
+            # Genuine X11 empty input region -> 100% pass-through
+            self.input_shape_combine_region(cairo.Region())
+            return
+
+        w, h = self.get_size()
+        if w <= 0 or h <= 0:
+            return
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        ctx = cairo.Context(surf)
+        ctx.set_operator(cairo.OPERATOR_CLEAR)
+        ctx.paint()
+        ctx.set_operator(cairo.OPERATOR_OVER)
+        ctx.set_source_rgba(1, 1, 1, 1)
+
+        col_x = self._col_x()
+        if self.interactive:
+            people = self._ordered_participants()
+            count = max(1, len(people))
+            for i in range(count):
+                cx = col_x + AVATAR_D / 2.0
+                cy = PAD + AVATAR_D / 2.0 + i * (AVATAR_D + AVATAR_GAP)
+                ctx.arc(cx, cy, AVATAR_D / 2.0 + 4, 0, 2 * math.pi)
+                ctx.fill()
+
+        if controls_open:
+            hx, hy, buttons = self._button_centers()
+            if hx is not None and buttons:
+                ctx.arc(hx, hy, AVATAR_D / 2.0 + 3, 0, 2 * math.pi)
+                ctx.fill()
+                for _name, cx, cy, r in buttons:
+                    ctx.arc(cx, cy, r + 6, 0, 2 * math.pi)
+                    ctx.fill()
+                last_cx = buttons[-1][1]
+                bx1 = min(hx, last_cx)
+                bx2 = max(hx, last_cx)
+                ctx.rectangle(bx1, hy - (BTN_D / 2.0 + 6), bx2 - bx1, BTN_D + 12)
+                ctx.fill()
+
+        region = Gdk.cairo_region_create_from_surface(surf)
+        self.input_shape_combine_region(region)
+
+    # ---------- Smooth Animation Loop (0% CPU when settled) ----------
+    def _ensure_anim_running(self):
+        if self._anim_timer is None:
+            self._anim_timer = GLib.timeout_add(16, self._tick_anim)
+
+    def _tick_anim(self):
+        changed = False
+        dt = 0.016
+
+        # Smooth speaking glow transition
+        for uid, p in list(self.participants.items()):
+            target = 1.0 if p.get("speaking") and not (p.get("mute") or p.get("deaf")) else 0.0
+            cur = self.speak_anim.get(uid, 0.0)
+            if abs(target - cur) > 0.01:
+                step = dt * (8.5 if target > cur else 5.0)
+                cur = min(target, cur + step) if target > cur else max(target, cur - step)
+                self.speak_anim[uid] = cur
+                changed = True
+            elif cur != target:
+                self.speak_anim[uid] = target
+                changed = True
+
+        # Smooth hover controls fade/scale transition
+        target_ctrl = 1.0 if self.self_hover else 0.0
+        if abs(target_ctrl - self.controls_anim) > 0.01:
+            step = dt * 8.0
+            if target_ctrl > self.controls_anim:
+                self.controls_anim = min(1.0, self.controls_anim + step)
+            else:
+                self.controls_anim = max(0.0, self.controls_anim - step)
+                if self.controls_anim <= 0.05:
+                    self.controls_anim = 0.0
+                    self._apply_input_shape()
+            changed = True
+        elif self.controls_anim != target_ctrl:
+            self.controls_anim = target_ctrl
+            changed = True
+            self._apply_input_shape()
+
+        if changed:
+            self.queue_draw()
+            return True
+
+        self._anim_timer = None
+        return False
+
+    # ---------- Input, Hover & Drag Handling ----------
+    def _hit_test(self, x, y):
+        if self.self_hover or self.controls_anim > 0.25:
+            _hx, _hy, buttons = self._button_centers()
+            for name, cx, cy, r in buttons:
+                if math.hypot(x - cx, y - cy) <= r + 6:
+                    return name
+
+        center = self._self_avatar_center()
+        if center is not None and math.hypot(x - center[0], y - center[1]) <= AVATAR_D / 2.0 + 4:
+            return "self"
+
+        if self.interactive:
+            col_x = self._col_x()
+            count = max(1, len(self._ordered_participants()))
+            for i in range(count):
+                cx = col_x + AVATAR_D / 2.0
+                cy = PAD + AVATAR_D / 2.0 + i * (AVATAR_D + AVATAR_GAP)
+                if math.hypot(x - cx, y - cy) <= AVATAR_D / 2.0 + 4:
+                    return "other"
+        return None
+
+    def on_query_tooltip(self, _widget, x, y, _keyboard_mode, tooltip):
+        hit = self._hit_test(x, y)
+        if hit == "mute":
+            if not self.connected or self.self_mute is None:
+                tooltip.set_text("Mute / Unmute (Vesktop mute state unavailable)")
+            elif self.self_mute:
+                tooltip.set_text("Unmute microphone")
+            else:
+                tooltip.set_text("Mute microphone")
+            return True
+        if hit == "deaf":
+            if not self.connected or self.self_deaf is None:
+                tooltip.set_text("Deafen / Undeafen (Vesktop audio state unavailable)")
+            elif self.self_deaf:
+                tooltip.set_text("Undeafen audio")
+            else:
+                tooltip.set_text("Deafen audio")
+            return True
+        if hit == "lock":
+            if self.interactive:
+                tooltip.set_text("Lock overlay (prevent dragging)")
+            else:
+                tooltip.set_text("Unlock overlay (allow dragging)")
+            return True
+        if hit == "self":
+            tooltip.set_text(
+                "Drag to move • Controls active" if self.interactive else "Overlay locked • Use buttons beside icon"
+            )
+            return True
+        return False
+
+    def on_enter(self, _w, event):
+        if self._in_self_hover_zone(event.x, event.y, include_controls=self.self_hover):
+            self._set_self_hover(True)
+        return False
+
+    def on_leave(self, _w, event):
+        if event.detail == Gdk.NotifyType.INFERIOR:
+            return False
+        if self._in_self_hover_zone(event.x, event.y, include_controls=self.self_hover):
+            return False
+        self.hovered_btn = None
+        self._set_self_hover(False)
+        self.queue_draw()
+        return False
+
+    def on_motion(self, _w, event):
+        if self.interactive and self._drag_origin and not self._dragging:
+            if math.hypot(event.x_root - self._drag_origin[0], event.y_root - self._drag_origin[1]) > 4:
+                self._dragging = True
+
+        if self.interactive and self._dragging and self._drag_origin and self._win_drag_start:
+            dx = int(round(event.x_root - self._drag_origin[0]))
+            dy = int(round(event.y_root - self._drag_origin[1]))
+            new_x = self._win_drag_start[0] + dx
+            new_y = self._win_drag_start[1] + dy
+            sx, sy, sw, sh = self._monitor_geometry()
+            new_x = max(sx, min(new_x, sx + sw - AVATAR_D - PAD * 2))
+            new_y = max(sy, min(new_y, sy + sh - AVATAR_D - PAD * 2))
+            self.pos_x = new_x
+            self.pos_y = new_y
+            self._recompute_layout()
+            return True
+
+        if self._in_self_hover_zone(event.x, event.y, include_controls=self.self_hover):
+            self._set_self_hover(True)
+        else:
+            self._set_self_hover(False)
+
+        hit = self._hit_test(event.x, event.y)
+        if hit != self.hovered_btn:
+            self.hovered_btn = hit
+            self.queue_draw()
+        return False
+
+    def on_button_press(self, _w, event):
+        if event.button != 1:
+            return False
+        hit = self._hit_test(event.x, event.y)
+        self._pressed_hit = hit
+        self._dragging = False
+        if self.interactive and hit in ("self", "other"):
+            self._drag_origin = (event.x_root, event.y_root)
+            self._win_drag_start = (self.pos_x, self.pos_y)
+        else:
+            self._drag_origin = None
+            self._win_drag_start = None
+        return hit is not None
+
+    def on_button_release(self, _w, event):
+        if event.button != 1:
+            return False
+        was_dragging = self._dragging
+        pressed = getattr(self, "_pressed_hit", None)
+        self._dragging = False
+        self._drag_origin = None
+        self._win_drag_start = None
+        self._pressed_hit = None
+
+        if was_dragging and self.interactive:
+            self.state["x"] = self.pos_x
+            self.state["y"] = self.pos_y
+            save_state(self.state)
+            self._recompute_layout()
+            self._apply_input_shape()
+            self.queue_draw()
+            return True
+
+        hit = self._hit_test(event.x, event.y)
+        if hit == pressed:
+            if hit == "mute":
+                self.toggle_mute()
+            elif hit == "deaf":
+                self.toggle_deaf()
+            elif hit == "lock":
+                self.toggle_interactive()
+        return hit is not None
+
+    def on_configure(self, *_args):
+        if not self.interactive and not self.self_hover and self.controls_anim <= 0.05:
+            self._apply_input_shape()
+        return False
+
+    def _on_window_state(self, _w, event):
+        if self.overlay_visible and (event.new_window_state & Gdk.WindowState.ICONIFIED):
+            GLib.idle_add(self.deiconify)
+        return False
+
+    # ---------- Pure Transparent Cairo Rendering ----------
+    def on_draw(self, _w, ctx):
+        ctx.save()
+        ctx.set_operator(cairo.OPERATOR_CLEAR)
+        ctx.paint()
+        ctx.restore()
+
+        col_x = self._col_x()
+        people = self._ordered_participants()
+
+        if people:
+            for idx, p in enumerate(people):
+                cx = col_x + AVATAR_D / 2.0
+                cy = PAD + AVATAR_D / 2.0 + idx * (AVATAR_D + AVATAR_GAP)
+                self._draw_participant_circle(ctx, p, cx, cy, is_self=(p["id"] == self.self_user_id))
+        else:
+            # Idle orb when not in a voice channel
+            cx = col_x + AVATAR_D / 2.0
+            cy = PAD + AVATAR_D / 2.0
+            self._draw_idle_orb(ctx, cx, cy)
+
+        if self.controls_anim > 0.01:
+            self._draw_action_buttons(ctx)
+
+        return True
+
+    def _draw_idle_orb(self, ctx, cx, cy):
+        r = AVATAR_D / 2.0
+        alpha = 0.92 if (self.interactive or self.self_hover) else (0.72 if self.connected else 0.45)
+
+        # Ambient drop shadow
+        ctx.save()
+        ctx.arc(cx, cy + 1.5, r + 2, 0, 2 * math.pi)
+        ctx.set_source_rgba(0, 0, 0, 0.35 * alpha)
+        ctx.fill()
+
+        # Circle fill
+        ctx.arc(cx, cy, r, 0, 2 * math.pi)
+        if self.connected and (self.self_deaf is True or self.self_mute is True):
+            ctx.set_source_rgba(0.85, 0.22, 0.24, 0.92)
+        else:
+            ctx.set_source_rgba(0.11, 0.12, 0.16, 0.84 * alpha)
+        ctx.fill()
+
+        # Interactive ring or subtle rim
+        ctx.arc(cx, cy, r + 0.5, 0, 2 * math.pi)
+        if self.interactive:
+            ctx.set_source_rgba(0.38, 0.72, 1.0, 0.85)
+            ctx.set_line_width(2.2)
+        else:
+            ctx.set_source_rgba(1, 1, 1, 0.22 * alpha)
+            ctx.set_line_width(1.4)
+        ctx.stroke()
+
+        if self.self_deaf is True:
+            draw_headphones_vector(ctx, cx, cy, 20, deafened=True, color=(1, 1, 1, 0.95))
+        else:
+            draw_mic_vector(ctx, cx, cy, 20, muted=(self.self_mute is True), color=(1, 1, 1, 0.95 * alpha))
+        ctx.restore()
+
+    def _draw_participant_circle(self, ctx, p, cx, cy, is_self=False):
+        r = AVATAR_D / 2.0
+        uid = p["id"]
+        glow = self.speak_anim.get(uid, 0.0)
+        muted = bool(p.get("mute"))
+        deaf = bool(p.get("deaf"))
+
+        ctx.save()
+
+        # Soft ambient drop shadow
+        ctx.arc(cx, cy + 1.5, r + 2, 0, 2 * math.pi)
+        ctx.set_source_rgba(0, 0, 0, 0.38)
+        ctx.fill()
+
+        # Multi-layered glowing green ring for active speaker
+        if glow > 0.01:
+            for expand, alpha_mul in ((7.5, 0.14), (5.0, 0.28), (3.0, 0.45)):
+                ctx.arc(cx, cy, r + expand * glow, 0, 2 * math.pi)
+                ctx.set_source_rgba(0.18, 0.82, 0.42, alpha_mul * glow)
+                ctx.fill()
+
+        # Avatar circle clip
+        ctx.save()
+        ctx.arc(cx, cy, r, 0, 2 * math.pi)
+        ctx.clip()
+
+        surf = self.avatars.get_surface(uid, p.get("avatar"))
+        if surf is not None:
+            ctx.save()
+            ctx.translate(cx - r, cy - r)
+            scale = AVATAR_D / float(surf.get_width())
+            ctx.scale(scale, scale)
+            ctx.set_source_surface(surf, 0, 0)
+            ctx.paint()
+            ctx.restore()
+        else:
+            col_idx = int(hashlib.md5(str(uid).encode()).hexdigest(), 16) % len(AVATAR_PALETTE)
+            cr, cg, cb = AVATAR_PALETTE[col_idx]
+            ctx.set_source_rgba(cr, cg, cb, 0.95)
+            ctx.paint()
+            letter = (p.get("name") or "?")[0].upper()
+            ctx.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(18)
+            ext = ctx.text_extents(letter)
+            ctx.set_source_rgba(1, 1, 1, 0.95)
+            ctx.move_to(cx - ext.width / 2 - ext.x_bearing, cy - ext.height / 2 - ext.y_bearing)
+            ctx.show_text(letter)
+
+        # Subtle dimming on muted/deafened avatar
+        if deaf or muted:
+            ctx.set_source_rgba(0, 0, 0, 0.25)
+            ctx.paint()
+        ctx.restore()
+
+        # Crisp speaking ring OR subtle inactive rim (or interactive halo on my circle when unlocked)
+        if glow > 0.01:
+            ctx.arc(cx, cy, r + 1.5, 0, 2 * math.pi)
+            ctx.set_source_rgba(0.22, 0.88, 0.46, 0.35 + 0.65 * glow)
+            ctx.set_line_width(2.8)
+            ctx.stroke()
+        elif self.interactive and is_self:
+            ctx.arc(cx, cy, r + 1.5, 0, 2 * math.pi)
+            ctx.set_source_rgba(0.38, 0.72, 1.0, 0.85)
+            ctx.set_line_width(2.2)
+            ctx.stroke()
+        else:
+            ctx.arc(cx, cy, r + 0.5, 0, 2 * math.pi)
+            ctx.set_source_rgba(1, 1, 1, 0.20)
+            ctx.set_line_width(1.3)
+            ctx.stroke()
+
+        # Small mute/deaf status badge at bottom-right of avatar
+        if deaf or muted:
+            bx = cx + r * 0.68
+            by = cy + r * 0.68
+            br = 8.5
+            ctx.arc(bx, by, br + 1.5, 0, 2 * math.pi)
+            ctx.set_source_rgba(0.08, 0.09, 0.12, 0.95)
+            ctx.fill()
+            ctx.arc(bx, by, br, 0, 2 * math.pi)
+            ctx.set_source_rgba(0.85, 0.22, 0.24, 1.0)
+            ctx.fill()
+            if deaf:
+                draw_headphones_vector(ctx, bx, by, 10.5, deafened=True, color=(1, 1, 1, 1))
+            else:
+                draw_mic_vector(ctx, bx, by, 10.5, muted=True, color=(1, 1, 1, 1))
+
+        ctx.restore()
+
+    def _draw_action_buttons(self, ctx):
+        t = self.controls_anim
+        eased = 1.0 - (1.0 - t) * (1.0 - t)
+        scale = 0.72 + 0.28 * eased
+        _hx, _hy, buttons = self._button_centers()
+        on_right = self._on_right_side()
+        slide_dir = -1 if on_right else 1
+        locked = not self.interactive
+
+        for idx, (name, target_cx, cy, r) in enumerate(buttons):
+            cx = target_cx - slide_dir * (1.0 - eased) * (14 + idx * 6)
+            hovered = self.hovered_btn == name
+
+            ctx.save()
+            ctx.translate(cx, cy)
+            ctx.scale(scale, scale)
+
+            # Drop shadow
+            ctx.arc(0, 1.5, r + 1.5, 0, 2 * math.pi)
+            ctx.set_source_rgba(0, 0, 0, 0.35 * eased)
+            ctx.fill()
+
+            # Button fill
+            ctx.arc(0, 0, r, 0, 2 * math.pi)
+            mute_known = self.connected and self.self_mute is not None
+            deaf_known = self.connected and self.self_deaf is not None
+            if (name == "mute" and mute_known and self.self_mute) or (
+                name == "deaf" and deaf_known and self.self_deaf
+            ):
+                ctx.set_source_rgba(0.86, 0.22, 0.24, (0.98 if hovered else 0.90) * eased)
+            elif name == "lock" and not locked:
+                ctx.set_source_rgba(0.22, 0.56, 0.88, (0.96 if hovered else 0.86) * eased)
+            else:
+                ctx.set_source_rgba(0.13, 0.15, 0.20, (0.94 if hovered else 0.82) * eased)
+            ctx.fill()
+
+            # Rim
+            ctx.arc(0, 0, r, 0, 2 * math.pi)
+            ctx.set_source_rgba(1, 1, 1, (0.48 if hovered else 0.22) * eased)
+            ctx.set_line_width(1.3)
+            ctx.stroke()
+
+            if name == "mute":
+                icon_alpha = (1.0 if mute_known else 0.40) * eased
+                draw_mic_vector(ctx, 0, 0, 16.5, muted=(mute_known and self.self_mute), color=(1, 1, 1, icon_alpha))
+            elif name == "deaf":
+                icon_alpha = (1.0 if deaf_known else 0.40) * eased
+                draw_headphones_vector(ctx, 0, 0, 16.5, deafened=(deaf_known and self.self_deaf), color=(1, 1, 1, icon_alpha))
+            elif name == "lock":
+                draw_lock_vector(ctx, 0, 0, 15.5, locked=locked, color=(1, 1, 1, eased))
+            ctx.restore()
+
+    # ---------- Vesktop RPC Background Thread ----------
+    def _send_voice_setting(self, key, value):
+        if not self.loop or not self.ws:
+            return
+        self._nonce += 1
+        payload = json.dumps(
+            {"cmd": "SET_VOICE_SETTINGS", "args": {key: value}, "nonce": f"vs-{self._nonce}"}
+        )
+        asyncio.run_coroutine_threadsafe(self.ws.send(payload), self.loop)
+
+    def _run_rpc_thread(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(self._rpc_loop())
+
+    async def _authorize_fallback(self, ws):
+        await ws.send(
+            json.dumps(
+                {
+                    "cmd": "AUTHORIZE",
+                    "args": {
+                        "client_id": CLIENT_ID,
+                        "scopes": ["rpc", "messages.read", "rpc.notifications.read"],
+                        "prompt": "none",
+                    },
+                    "nonce": "authz",
+                }
+            )
+        )
+        while True:
+            msg = json.loads(await ws.recv())
+            if msg.get("cmd") == "AUTHORIZE":
+                code = (msg.get("data") or {}).get("code")
+                if not code:
+                    raise RuntimeError("Authorization denied")
+                req = urllib.request.Request(
+                    "https://streamkit.discord.com/overlay/token",
+                    data=json.dumps({"code": code}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    token = json.loads(resp.read().decode("utf-8"))["access_token"]
+                save_access_token(token)
+                return token
+
+    async def _subscribe_channel(self, ws, cid):
+        for evt in (
+            "VOICE_STATE_CREATE",
+            "VOICE_STATE_UPDATE",
+            "VOICE_STATE_DELETE",
+            "SPEAKING_START",
+            "SPEAKING_STOP",
+        ):
+            await ws.send(
+                json.dumps(
+                    {"cmd": "SUBSCRIBE", "evt": evt, "args": {"channel_id": cid}, "nonce": f"sub-{evt}"}
+                )
+            )
+
+    async def _unsubscribe_channel(self, ws, cid):
+        for evt in (
+            "VOICE_STATE_CREATE",
+            "VOICE_STATE_UPDATE",
+            "VOICE_STATE_DELETE",
+            "SPEAKING_START",
+            "SPEAKING_STOP",
+        ):
+            await ws.send(
+                json.dumps(
+                    {"cmd": "UNSUBSCRIBE", "evt": evt, "args": {"channel_id": cid}, "nonce": f"unsub-{evt}"}
+                )
+            )
+
+    def _parse_participant(self, vs, join_order=0):
+        user = vs.get("user") or {}
+        uid = str(user.get("id") or "")
+        vst = vs.get("voice_state") or {}
+        name = vs.get("nick") or user.get("global_name") or user.get("username") or uid
+        return {
+            "id": uid,
+            "name": name,
+            "avatar": user.get("avatar"),
+            "mute": bool(vs.get("mute") or vst.get("mute") or vst.get("self_mute") or vst.get("suppress")),
+            "deaf": bool(vst.get("deaf") or vst.get("self_deaf")),
+            "speaking": False,
+            "join_order": join_order,
+        }
+
+    def _apply_channel_snapshot(self, data):
+        prev_cid = self.channel_id
+        if not data or not data.get("id"):
+            self.channel_id = None
+            if self.auto_mode and self.overlay_visible and self._manual_override is None:
+                self._schedule_auto_hide()
+                return False
+            self._cancel_auto_hide_timer()
+            self._manual_override = None
+            self.participants.clear()
+            self.speak_anim.clear()
+        else:
+            self._cancel_auto_hide_timer()
+            if prev_cid is None:
+                self._manual_override = None
+            self.channel_id = str(data["id"])
+            new_map = {}
+            for idx, vs in enumerate(data.get("voice_states") or []):
+                p = self._parse_participant(vs, join_order=idx)
+                if p["id"]:
+                    if p["id"] in self.participants:
+                        p["speaking"] = self.participants[p["id"]].get("speaking", False)
+                    new_map[p["id"]] = p
+            self.participants = new_map
+        self._recompute_layout()
+        self._apply_visibility()
+        self._apply_input_shape()
+        self.queue_draw()
+        return False
+
+    async def _connect_rpc_ws(self):
+        last_err = None
+        for port in RPC_PORTS:
+            url = f"ws://127.0.0.1:{port}/?v=1&client_id={CLIENT_ID}"
+            try:
+                return await websockets.connect(url, origin=ORIGIN, open_timeout=1.5)
+            except Exception as exc:
+                last_err = exc
+        raise last_err or ConnectionError("No Discord/Vesktop RPC socket available")
+
+    async def _rpc_loop(self):
+        join_seq = 100
+        while True:
+            ws = None
+            try:
+                ws = await self._connect_rpc_ws()
+                self.ws = ws
+                await ws.recv()  # READY
+
+                token = read_access_token()
+                if not token:
+                    token = await self._authorize_fallback(ws)
+
+                await ws.send(
+                    json.dumps(
+                        {"cmd": "AUTHENTICATE", "args": {"access_token": token}, "nonce": "auth"}
+                    )
+                )
+                auth_msg = json.loads(await ws.recv())
+                if auth_msg.get("evt") == "ERROR":
+                    token = await self._authorize_fallback(ws)
+                    await ws.send(
+                        json.dumps(
+                            {"cmd": "AUTHENTICATE", "args": {"access_token": token}, "nonce": "auth2"}
+                        )
+                    )
+                    auth_msg = json.loads(await ws.recv())
+
+                self_user = (auth_msg.get("data") or {}).get("user") or {}
+                self.self_user_id = str(self_user.get("id") or "")
+
+                await ws.send(json.dumps({"cmd": "GET_VOICE_SETTINGS", "args": {}, "nonce": "gvs"}))
+                await ws.send(
+                    json.dumps(
+                        {"cmd": "SUBSCRIBE", "evt": "VOICE_SETTINGS_UPDATE", "args": {}, "nonce": "sub-vs"}
+                    )
+                )
+                await ws.send(json.dumps({"cmd": "GET_SELECTED_VOICE_CHANNEL", "args": {}, "nonce": "gsvc"}))
+                await ws.send(
+                    json.dumps(
+                        {"cmd": "SUBSCRIBE", "evt": "VOICE_CHANNEL_SELECT", "args": {}, "nonce": "sub-vcs"}
+                    )
+                )
+
+                GLib.idle_add(self._on_rpc_connected, True)
+                subscribed_cid = None
+
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    cmd = msg.get("cmd")
+                    evt = msg.get("evt")
+                    data = msg.get("data") or {}
+
+                    if cmd == "GET_VOICE_SETTINGS" or (cmd == "DISPATCH" and evt == "VOICE_SETTINGS_UPDATE"):
+                        GLib.idle_add(
+                            self._on_voice_settings,
+                            bool(data.get("mute", False)),
+                            bool(data.get("deaf", False)),
+                        )
+                    elif cmd == "SET_VOICE_SETTINGS" and "mute" in data:
+                        GLib.idle_add(
+                            self._on_voice_settings,
+                            bool(data.get("mute", self.self_mute)),
+                            bool(data.get("deaf", self.self_deaf)),
+                        )
+                    elif cmd == "GET_SELECTED_VOICE_CHANNEL":
+                        new_cid = str(data["id"]) if data and data.get("id") else None
+                        if subscribed_cid and subscribed_cid != new_cid:
+                            await self._unsubscribe_channel(ws, subscribed_cid)
+                            subscribed_cid = None
+                        if new_cid and new_cid != subscribed_cid:
+                            await self._subscribe_channel(ws, new_cid)
+                            subscribed_cid = new_cid
+                        GLib.idle_add(self._apply_channel_snapshot, data)
+                    elif cmd == "DISPATCH" and evt == "VOICE_CHANNEL_SELECT":
+                        new_cid = str(data["channel_id"]) if data and data.get("channel_id") else None
+                        if subscribed_cid and subscribed_cid != new_cid:
+                            await self._unsubscribe_channel(ws, subscribed_cid)
+                            subscribed_cid = None
+                        if new_cid:
+                            GLib.idle_add(self._cancel_auto_hide_timer)
+                            await ws.send(
+                                json.dumps({"cmd": "GET_SELECTED_VOICE_CHANNEL", "args": {}, "nonce": "gsvc2"})
+                            )
+                        else:
+                            GLib.idle_add(self._apply_channel_snapshot, None)
+                    elif cmd == "DISPATCH" and evt in ("VOICE_STATE_CREATE", "VOICE_STATE_UPDATE"):
+                        join_seq += 1
+                        p = self._parse_participant(data, join_order=join_seq)
+                        if p["id"]:
+                            GLib.idle_add(self._on_participant_update, p)
+                    elif cmd == "DISPATCH" and evt == "VOICE_STATE_DELETE":
+                        uid = str((data.get("user") or {}).get("id") or "")
+                        if uid:
+                            GLib.idle_add(self._on_participant_delete, uid)
+                    elif cmd == "DISPATCH" and evt in ("SPEAKING_START", "SPEAKING_STOP"):
+                        uid = str(data.get("user_id") or "")
+                        if uid:
+                            GLib.idle_add(self._on_speaking, uid, evt == "SPEAKING_START")
+            except Exception:
+                pass
+            finally:
+                self.ws = None
+                if ws is not None:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                GLib.idle_add(self._on_rpc_connected, False)
+            await asyncio.sleep(3)
+
+    def _on_rpc_connected(self, connected):
+        was_connected = self.connected
+        self.connected = connected
+        if not connected:
+            self._cancel_auto_hide_timer()
+            self.self_mute = None
+            self.self_deaf = None
+            self.channel_id = None
+            if was_connected:
+                self._manual_override = None
+                self.participants.clear()
+                self.speak_anim.clear()
+                self._recompute_layout()
+                self._apply_visibility()
+                self._apply_input_shape()
+        self.queue_draw()
+        return False
+
+    def _on_voice_settings(self, muted, deafened):
+        self.self_mute = muted
+        self.self_deaf = deafened
+        self.queue_draw()
+        return False
+
+    def _on_participant_update(self, p):
+        uid = p["id"]
+        if uid in self.participants:
+            p["speaking"] = self.participants[uid].get("speaking", False)
+            p["join_order"] = self.participants[uid].get("join_order", p["join_order"])
+            self.participants[uid] = p
+        else:
+            self.participants[uid] = p
+            self._recompute_layout()
+            self._apply_input_shape()
+        self.queue_draw()
+        return False
+
+    def _on_participant_delete(self, uid):
+        if uid in self.participants:
+            del self.participants[uid]
+            self.speak_anim.pop(uid, None)
+            self._recompute_layout()
+            self._apply_input_shape()
+            self.queue_draw()
+        return False
+
+    def _on_speaking(self, uid, speaking):
+        if uid in self.participants:
+            self.participants[uid]["speaking"] = speaking
+            self._ensure_anim_running()
+        return False
+
+
+class OverlayApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID,
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
+        )
+        self.win = None
+
+    def do_activate(self):
+        if self.win is None:
+            self.win = OverlayWindow(self)
+
+    def do_command_line(self, command_line):
+        args = command_line.get_arguments()[1:]
+        if self.win is None:
+            self.win = OverlayWindow(self)
+
+        if "--toggle-visible" in args:
+            self.win.toggle_visible()
+        elif "--show" in args:
+            self.win.set_visible_state(True)
+        elif "--hide" in args:
+            self.win.set_visible_state(False)
+        elif "--toggle-interactive" in args:
+            self.win.toggle_interactive()
+        elif "--toggle-mute" in args:
+            self.win.toggle_mute()
+        elif "--toggle-deaf" in args:
+            self.win.toggle_deaf()
+        elif "--toggle-auto" in args:
+            self.win.toggle_auto_mode()
+        elif "--auto-on" in args:
+            self.win.set_auto_mode(True)
+        elif "--auto-off" in args:
+            self.win.set_auto_mode(False)
+        elif "--status" in args:
+            w = self.win
+            command_line.print_literal(
+                json.dumps(
+                    {
+                        "pos": [w.pos_x, w.pos_y],
+                        "win_pos": list(w.get_position()),
+                        "size": list(w.get_size()),
+                        "visible": w.overlay_visible,
+                        "auto_mode": w.auto_mode,
+                        "in_voice": bool(w.connected and w.channel_id),
+                        "channel_id": w.channel_id,
+                        "interactive": w.interactive,
+                        "self_hover": w.self_hover,
+                        "controls_anim": w.controls_anim,
+                        "self_user_id": w.self_user_id,
+                        "participants": list(w.participants.keys()),
+                        "self_center": w._self_avatar_center(),
+                        "poll_active": w._hover_poll_timer is not None,
+                        "self_mute": w.self_mute,
+                        "self_deaf": w.self_deaf,
+                        "connected": w.connected,
+                    }
+                )
+                + "\n"
+            )
+        elif "--quit" in args:
+            self.quit()
+        return 0
+
+
+def main():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    app = OverlayApp()
+    sys.exit(app.run(sys.argv))
+
+
+if __name__ == "__main__":
+    main()
