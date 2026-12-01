@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Vesktop Voice Overlay
+Comment=Floating circular Discord/Vesktop voice chat overlay with hover controls
+Exec=@EXEC_PATH@
+Icon=audio-headset
+Terminal=false
+Categories=AudioVideo;Network;
