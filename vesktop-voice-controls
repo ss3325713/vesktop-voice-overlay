@@ -334,10 +334,13 @@ class OverlayWindow(Gtk.ApplicationWindow):
         )
         self.add(self.canvas)
 
+        self.add_events(Gdk.EventMask.VISIBILITY_NOTIFY_MASK)
         self.canvas.set_has_tooltip(True)
         self.canvas.connect("draw", self.on_draw)
         self.canvas.connect("query-tooltip", self.on_query_tooltip)
         self.connect("realize", self._on_realize)
+        self.connect("map-event", lambda *_: self._raise_overlay())
+        self.connect("visibility-notify-event", self._on_visibility_notify)
         self.canvas.connect("enter-notify-event", self.on_enter)
         self.canvas.connect("leave-notify-event", self.on_leave)
         self.canvas.connect("motion-notify-event", self.on_motion)
@@ -346,6 +349,7 @@ class OverlayWindow(Gtk.ApplicationWindow):
         self.connect("configure-event", self.on_configure)
         self.connect("window-state-event", self._on_window_state)
 
+        self._last_raise_ts = 0.0
         self._build_tray_icon()
         self._recompute_layout()
 
@@ -434,6 +438,7 @@ class OverlayWindow(Gtk.ApplicationWindow):
             self.show_all()
             self._recompute_layout()
             self._apply_input_shape()
+            self._raise_overlay()
         else:
             self._cancel_hide_timer()
             self.self_hover = False
@@ -693,9 +698,32 @@ class OverlayWindow(Gtk.ApplicationWindow):
                 self._set_self_hover(True)
         return True
 
+    def _on_visibility_notify(self, _w, event):
+        if (
+            self.overlay_visible
+            and event.state != Gdk.VisibilityState.UNOBSCURED
+            and not self.self_hover
+        ):
+            now = time.monotonic()
+            if now - self._last_raise_ts > 0.15:
+                self._last_raise_ts = now
+                self._raise_overlay()
+        return False
+
+    def _raise_overlay(self):
+        if self.overlay_visible and self.get_realized():
+            gdk_win = self.get_window()
+            if gdk_win is not None:
+                gdk_win.raise_()
+        return False
+
     def _on_realize(self, *_args):
+        gdk_win = self.get_window()
+        if gdk_win is not None:
+            gdk_win.set_override_redirect(True)
         self._recompute_layout()
         self._apply_input_shape()
+        self._raise_overlay()
 
     def _apply_input_shape(self):
         if not self.get_realized():
